@@ -157,60 +157,104 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 	return typeof prior.omitted === "number" && current.omitted === prior.omitted + dropped;
 }
 
-/**
- * Replay earlier turns as labelled history, then send trailing input directly. A replay without
- * trailing input was rebuilt mid-turn (e.g. by compaction), so it asks agy to resume that turn.
- * Reject oversized replay instead of letting agy silently truncate its tail.
- */
-export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
-	let split = replay.length;
-	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
-	const blocks: ContentBlock[] = [];
-	if (split > 0) {
-		blocks.push({ type: "text", text: prompt.render(transcriptTemplate, {}) });
-		for (const message of replay.slice(0, split)) {
-			const tag = message.role === "toolResult" ? "tool_result" : message.role;
-			const attrs =
-				message.role === "toolResult"
-					? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
-					: "";
-			blocks.push({ type: "text", text: `<${tag}${attrs}>` });
-			if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
-			else
-				for (const part of message.content) {
-					switch (part.type) {
-						case "text":
-							blocks.push({ type: "text", text: part.text });
-							break;
-						case "image":
-							blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
-							break;
-						case "thinking":
-							blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
-							break;
-						case "toolCall":
-							blocks.push({
-								type: "text",
-								text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</tool_call>`,
-							});
-							break;
-					}
-				}
-			blocks.push({ type: "text", text: `</${tag}>` });
-		}
-		blocks.push({ type: "text", text: "</conversation-checkpoint>" });
-		if (split === replay.length) blocks.push({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
-	}
-	for (const message of replay.slice(split)) {
-		if (isInputMessage(message)) blocks.push(...inputBlocks(message));
-	}
+/** One transcript message kept apart so an oversized replay can shrink its oldest bodies. */
+interface ReplayHistoryEntry {
+	readonly open: ContentBlock;
+	body: ContentBlock[];
+	readonly close: ContentBlock;
+}
+
+/** Bodies smaller than this would only grow by carrying an elision marker. */
+const REPLAY_ELISION_FLOOR = 256;
+
+function replayTextBytes(blocks: readonly ContentBlock[]): number {
 	let bytes = 0;
 	for (const block of blocks) {
 		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
 	}
+	return bytes;
+}
+
+/** Replace a body with a marker, keeping images (agy accounts prompt size in text). */
+function elideReplayBody(body: readonly ContentBlock[], bytes: number): ContentBlock[] {
+	return [
+		{
+			type: "text",
+			text: `[… ${bytes} bytes of earlier transcript content elided to fit the Antigravity CLI replay limit …]`,
+		},
+		...body.filter(block => block.type !== "text"),
+	];
+}
+
+/**
+ * Replay earlier turns as labelled history, then send trailing input directly. A replay without
+ * trailing input was rebuilt mid-turn (e.g. by compaction), so it asks agy to resume that turn.
+ * An oversized replay drops the oldest transcript bodies instead of failing: agy silently
+ * truncates the tail of a prompt that is too large, which would lose the newest content.
+ */
+export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
+	let split = replay.length;
+	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
+	const history: ReplayHistoryEntry[] = [];
+	for (const message of replay.slice(0, split)) {
+		const tag = message.role === "toolResult" ? "tool_result" : message.role;
+		const attrs =
+			message.role === "toolResult"
+				? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
+				: "";
+		const body: ContentBlock[] = [];
+		if (typeof message.content === "string") body.push({ type: "text", text: message.content });
+		else
+			for (const part of message.content) {
+				switch (part.type) {
+					case "text":
+						body.push({ type: "text", text: part.text });
+						break;
+					case "image":
+						body.push({ type: "image", data: part.data, mimeType: part.mimeType });
+						break;
+					case "thinking":
+						body.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
+						break;
+					case "toolCall":
+						body.push({
+							type: "text",
+							text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</tool_call>`,
+						});
+						break;
+				}
+			}
+		history.push({ open: { type: "text", text: `<${tag}${attrs}>` }, body, close: { type: "text", text: `</${tag}>` } });
+	}
+	const tail: ContentBlock[] = [];
+	for (const message of replay.slice(split)) {
+		if (isInputMessage(message)) tail.push(...inputBlocks(message));
+	}
+	const assemble = (): ContentBlock[] => {
+		const blocks: ContentBlock[] = [];
+		if (split > 0) {
+			blocks.push({ type: "text", text: prompt.render(transcriptTemplate, {}) });
+			for (const entry of history) blocks.push(entry.open, ...entry.body, entry.close);
+			blocks.push({ type: "text", text: "</conversation-checkpoint>" });
+			if (split === replay.length) blocks.push({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
+		}
+		blocks.push(...tail);
+		return blocks;
+	};
+	let blocks = assemble();
+	let bytes = replayTextBytes(blocks);
+	if (bytes <= REPLAY_TEXT_LIMIT) return blocks;
+	for (const entry of history) {
+		if (bytes <= REPLAY_TEXT_LIMIT) break;
+		const bodyBytes = replayTextBytes(entry.body);
+		if (bodyBytes < REPLAY_ELISION_FLOOR) continue;
+		entry.body = elideReplayBody(entry.body, bodyBytes);
+		blocks = assemble();
+		bytes = replayTextBytes(blocks);
+	}
 	if (bytes > REPLAY_TEXT_LIMIT) {
 		throw new Error(
-			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
+			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit even after eliding stored history; the newest message does not fit and was not sent.`,
 		);
 	}
 	return blocks;

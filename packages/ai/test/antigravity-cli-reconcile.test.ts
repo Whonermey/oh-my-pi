@@ -226,4 +226,19 @@ describe("antigravity-cli replayPrompt", () => {
 		expect(blocks.at(-2)).toEqual({ type: "text", text: "</conversation-checkpoint>" });
 		expect(blocks.at(-1)).toEqual({ type: "text", text: "commit and push the changes" });
 	});
+
+	it("elides the oldest transcript bodies instead of rejecting an oversized replay", () => {
+		const blocks = replayPrompt([
+			user("old request"),
+			toolResultMessage("agy_old", "x".repeat(120_000)),
+			toolResultMessage("agy_new", "y".repeat(60_000)),
+			user("do the next thing"),
+		]);
+		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+
+		expect(text).toContain("do the next thing");
+		expect(text).toContain("bytes of earlier transcript content elided");
+		expect(text).not.toContain("x".repeat(1_000));
+		expect(text).toContain("y".repeat(1_000));
+	});
 });
