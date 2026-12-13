@@ -239,9 +239,12 @@ function vacuumInto(store: string, id: string, target: string): void {
 }
 
 function assertCheckpoint(value: AntigravityCliCheckpoint): void {
-	if (![value.steps, value.generations, value.executions].every(count => Number.isSafeInteger(count) && count > 0)) {
+	// Conversations whose tools all ran through the MCP bridge have no agy-native executions:
+	// an empty executor_metadata table is a valid high-water mark, not a missing checkpoint.
+	if (![value.steps, value.generations, value.executions].every(count => Number.isSafeInteger(count) && count >= 0)) {
 		throw new Error("Antigravity CLI checkpoint must contain completed conversation rows");
 	}
+	if (value.steps === 0) throw new Error("Antigravity CLI checkpoint must contain completed conversation rows");
 }
 
 function assertIdentity(db: Database, id: string): void {

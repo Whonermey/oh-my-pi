@@ -45,6 +45,7 @@ class Harness {
 	readonly transports: FakeTransport[] = [];
 	readonly loadSessions: string[] = [];
 	readonly sessions: string[] = [];
+	readonly prompts: string[] = [];
 	readonly geminiDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-host-test-"));
 
 	schedule = (delayMs: number, callback: () => void): FakeTimer => {
@@ -70,7 +71,10 @@ class Harness {
 			},
 			closeSession: async () => ({}),
 			setSessionConfigOption: async () => ({ configOptions: [] }),
-			prompt: async (params: { sessionId: string }) => {
+			prompt: async (params: { sessionId: string; prompt?: { type: string; text?: string }[] }) => {
+				this.prompts.push(
+					(params.prompt ?? []).map(block => (block.type === "text" ? (block.text ?? "") : "")).join(""),
+				);
 				this.emitText(options, params.sessionId, "ok");
 				return { stopReason: "end_turn" };
 			},
@@ -126,7 +130,7 @@ function readResult(writer: StepWriter, text: string): ToolResultMessage {
 	};
 }
 
-it("rejects an oversized UTF-8 replay before starting a new conversation", async () => {
+it("omits oversized UTF-8 history instead of refusing to start a new conversation", async () => {
 	const harness = new Harness();
 	const host = new AgyHost({
 		schedule: harness.schedule,
@@ -134,10 +138,13 @@ it("rejects an oversized UTF-8 replay before starting a new conversation", async
 	});
 	try {
 		const history = assistantMessage([{ type: "text", text: "é".repeat(75_000) }], { stopReason: "stop" });
-		await expect(harness.step([user("earlier request"), history, user("latest request")], host)).rejects.toThrow(
-			/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/,
-		);
-		expect(harness.sessions).toEqual([]);
+		await harness.step([user("earlier request"), history, user("latest request")], host);
+		expect(harness.sessions).toHaveLength(1);
+		const sent = harness.prompts.at(-1) ?? "";
+
+		expect(sent).toContain("earlier messages omitted");
+		expect(sent).toContain("latest request");
+		expect(sent).not.toContain("é".repeat(1_000));
 	} finally {
 		host.close();
 		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
