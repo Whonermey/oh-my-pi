@@ -232,7 +232,9 @@ describe("antigravity-cli replayPrompt", () => {
 		for (let index = 0; index < 40; index++) {
 			messages.push(user(`request ${index}`));
 			messages.push(
-				assistantMessage([{ type: "toolCall", id: `agy_${index}`, name: "read", arguments: { path: `f${index}` } }]),
+				assistantMessage([
+					{ type: "toolCall", id: `agy_${index}`, name: "read", arguments: { path: `f${index}` } },
+				]),
 			);
 			messages.push(toolResultMessage(`agy_${index}`, `${index}`.padEnd(4_000, "x")));
 		}

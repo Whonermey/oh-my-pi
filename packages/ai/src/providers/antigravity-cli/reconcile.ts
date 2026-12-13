@@ -214,7 +214,11 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 						break;
 				}
 			}
-		history.push({ open: { type: "text", text: `<${tag}${attrs}>` }, body, close: { type: "text", text: `</${tag}>` } });
+		history.push({
+			open: { type: "text", text: `<${tag}${attrs}>` },
+			body,
+			close: { type: "text", text: `</${tag}>` },
+		});
 	}
 	const tail: ContentBlock[] = [];
 	for (const message of replay.slice(split)) {
@@ -234,8 +238,7 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 	let remaining = fixed;
 	for (const cost of costs) remaining += cost;
 	let dropped = 0;
-	const totalWithOmission = (): number =>
-		remaining + (dropped > 0 ? textCost(omittedText(dropped)) : 0);
+	const totalWithOmission = (): number => remaining + (dropped > 0 ? textCost(omittedText(dropped)) : 0);
 
 	// A marker costs bytes per message, so leave messages out whole instead of stubbing each body:
 	// the budget then holds the newest real content instead of a wall of placeholders.
