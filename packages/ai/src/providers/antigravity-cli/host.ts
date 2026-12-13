@@ -911,7 +911,14 @@ export class AgyHost implements ProviderSessionState {
 		step.writer.usage(this.#contextTokens, this.#takeUnreportedUsage(conversationId, step.writer.output.model));
 		const transcript = [...step.messages, step.writer.output];
 		const digest = transcriptDigest(transcript);
-		step.writer.finish("toolUse", { type: "antigravityCli", conversationId, digest });
+		// Record agy's durable marks for this step too, so an interrupted turn resumes instead of replaying.
+		let checkpoint: AntigravityCliCheckpoint | undefined;
+		try {
+			checkpoint = readConversationCheckpoint(this.#geminiDir, conversationId, digest);
+		} catch {
+			logger.debug("Antigravity CLI has no durable tool checkpoint; live continuation remains available");
+		}
+		step.writer.finish("toolUse", { type: "antigravityCli", conversationId, digest, checkpoint });
 		this.#commitLedger(conversationId, transcript, pending.call.id);
 		step.done.resolve();
 		// Its hold limit passed while queued; omp still runs it and agy receives the result in a new turn.

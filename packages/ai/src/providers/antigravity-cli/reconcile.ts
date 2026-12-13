@@ -157,15 +157,16 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 	return typeof prior.omitted === "number" && current.omitted === prior.omitted + dropped;
 }
 
-/** One transcript message kept apart so an oversized replay can shrink its oldest bodies. */
+function isToolResultEntry(entry: ReplayHistoryEntry): boolean {
+	return entry.open.type === "text" && entry.open.text.startsWith("<tool_result");
+}
+
+/** One transcript message kept apart so an oversized replay can omit or shrink it. */
 interface ReplayHistoryEntry {
 	readonly open: ContentBlock;
 	body: ContentBlock[];
 	readonly close: ContentBlock;
 }
-
-/** Bodies smaller than this would only grow by carrying an elision marker. */
-const REPLAY_ELISION_FLOOR = 256;
 
 function replayTextBytes(blocks: readonly ContentBlock[]): number {
 	let bytes = 0;
@@ -173,17 +174,6 @@ function replayTextBytes(blocks: readonly ContentBlock[]): number {
 		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
 	}
 	return bytes;
-}
-
-/** Replace a body with a marker, keeping images (agy accounts prompt size in text). */
-function elideReplayBody(body: readonly ContentBlock[], bytes: number): ContentBlock[] {
-	return [
-		{
-			type: "text",
-			text: `[… ${bytes} bytes of earlier transcript content elided to fit the Antigravity CLI replay limit …]`,
-		},
-		...body.filter(block => block.type !== "text"),
-	];
 }
 
 /**
@@ -230,31 +220,48 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 	for (const message of replay.slice(split)) {
 		if (isInputMessage(message)) tail.push(...inputBlocks(message));
 	}
-	const assemble = (): ContentBlock[] => {
-		const blocks: ContentBlock[] = [];
-		if (split > 0) {
-			blocks.push({ type: "text", text: prompt.render(transcriptTemplate, {}) });
-			for (const entry of history) blocks.push(entry.open, ...entry.body, entry.close);
-			blocks.push({ type: "text", text: "</conversation-checkpoint>" });
-			if (split === replay.length) blocks.push({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
-		}
-		blocks.push(...tail);
-		return blocks;
-	};
-	let blocks = assemble();
-	let bytes = replayTextBytes(blocks);
-	if (bytes <= REPLAY_TEXT_LIMIT) return blocks;
-	for (const entry of history) {
-		if (bytes <= REPLAY_TEXT_LIMIT) break;
-		const bodyBytes = replayTextBytes(entry.body);
-		if (bodyBytes < REPLAY_ELISION_FLOOR) continue;
-		entry.body = elideReplayBody(entry.body, bodyBytes);
-		blocks = assemble();
-		bytes = replayTextBytes(blocks);
+	const headerText = split > 0 ? prompt.render(transcriptTemplate, {}) : "";
+	const closeText = "</conversation-checkpoint>";
+	const resumeText = split === replay.length ? prompt.render(resumeTurnTemplate, {}) : "";
+	const omittedText = (count: number): string =>
+		`[… ${count} earlier messages omitted to fit the Antigravity CLI replay limit …]`;
+	const textCost = (text: string): number => Buffer.byteLength(text, "utf8") + 2;
+	const entryBlocks = (entry: ReplayHistoryEntry): ContentBlock[] => [entry.open, ...entry.body, entry.close];
+
+	const costs = history.map(entry => replayTextBytes(entryBlocks(entry)));
+	const fixed =
+		textCost(headerText) + (split > 0 ? textCost(closeText) + textCost(resumeText) : 0) + replayTextBytes(tail);
+	let remaining = fixed;
+	for (const cost of costs) remaining += cost;
+	let dropped = 0;
+	const totalWithOmission = (): number =>
+		remaining + (dropped > 0 ? textCost(omittedText(dropped)) : 0);
+
+	// A marker costs bytes per message, so leave messages out whole instead of stubbing each body:
+	// the budget then holds the newest real content instead of a wall of placeholders.
+	while (dropped < history.length && totalWithOmission() > REPLAY_TEXT_LIMIT) {
+		remaining -= costs[dropped]!;
+		dropped++;
 	}
+	// A retained history must not start with a tool result whose call was left out.
+	while (dropped < history.length && isToolResultEntry(history[dropped]!)) {
+		remaining -= costs[dropped]!;
+		dropped++;
+	}
+
+	const blocks: ContentBlock[] = [];
+	if (split > 0) {
+		blocks.push({ type: "text", text: headerText });
+		if (dropped > 0) blocks.push({ type: "text", text: omittedText(dropped) });
+		for (const entry of history.slice(dropped)) blocks.push(...entryBlocks(entry));
+		blocks.push({ type: "text", text: closeText });
+		if (split === replay.length) blocks.push({ type: "text", text: resumeText });
+	}
+	blocks.push(...tail);
+	const bytes = replayTextBytes(blocks);
 	if (bytes > REPLAY_TEXT_LIMIT) {
 		throw new Error(
-			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit even after eliding stored history; the newest message does not fit and was not sent.`,
+			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit even after omitting stored history; the newest message does not fit and was not sent.`,
 		);
 	}
 	return blocks;

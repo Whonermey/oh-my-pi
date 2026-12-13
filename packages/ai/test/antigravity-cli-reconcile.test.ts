@@ -227,18 +227,34 @@ describe("antigravity-cli replayPrompt", () => {
 		expect(blocks.at(-1)).toEqual({ type: "text", text: "commit and push the changes" });
 	});
 
-	it("elides the oldest transcript bodies instead of rejecting an oversized replay", () => {
-		const blocks = replayPrompt([
-			user("old request"),
-			toolResultMessage("agy_old", "x".repeat(120_000)),
-			toolResultMessage("agy_new", "y".repeat(60_000)),
-			user("do the next thing"),
-		]);
+	it("leaves the oldest messages out intact instead of stubbing every body", () => {
+		const messages: Message[] = [];
+		for (let index = 0; index < 40; index++) {
+			messages.push(user(`request ${index}`));
+			messages.push(
+				assistantMessage([{ type: "toolCall", id: `agy_${index}`, name: "read", arguments: { path: `f${index}` } }]),
+			);
+			messages.push(toolResultMessage(`agy_${index}`, `${index}`.padEnd(4_000, "x")));
+		}
+		const blocks = replayPrompt([...messages, user("do the next thing")]);
+		const texts = blocks.flatMap(block => (block.type === "text" ? [block.text] : []));
+		const total = texts.reduce((bytes, text) => bytes + Buffer.byteLength(text, "utf8"), 0);
+		const omitted = texts.findIndex(text => text.includes("earlier messages omitted"));
+
+		expect(total).toBeLessThanOrEqual(150_000);
+		expect(texts.at(-1)).toBe("do the next thing");
+		expect(texts.join("\n")).toContain("request 39");
+		expect(texts.join("\n")).not.toContain("request 0");
+		expect(omitted).toBeGreaterThan(-1);
+		expect(texts[omitted + 1]?.startsWith("<tool_result")).toBe(false);
+	});
+
+	it("omits the stored history rather than failing when what remains still does not fit", () => {
+		const blocks = replayPrompt([user("old"), toolResultMessage("agy_1", "z".repeat(200_000)), user("next")]);
 		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 
-		expect(text).toContain("do the next thing");
-		expect(text).toContain("bytes of earlier transcript content elided");
-		expect(text).not.toContain("x".repeat(1_000));
-		expect(text).toContain("y".repeat(1_000));
+		expect(text).toContain("next");
+		expect(text).toContain("earlier messages omitted");
+		expect(text).not.toContain("zzzz");
 	});
 });
